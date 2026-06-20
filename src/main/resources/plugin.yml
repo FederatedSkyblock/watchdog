@@ -1,0 +1,6 @@
+name: watchdog
+version: '${version}'
+
+main: com.federatedskyblock.watchdog.Watchdog
+api-version: '1.21'
+load: POSTWORLD
