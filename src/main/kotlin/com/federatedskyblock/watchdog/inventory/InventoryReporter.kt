@@ -3,10 +3,12 @@ package com.federatedskyblock.watchdog.inventory
 import com.federatedskyblock.watchdog.CentralConfig
 import com.federatedskyblock.watchdog.Watchdog
 import com.google.gson.Gson
+import com.google.gson.annotations.SerializedName
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
@@ -27,6 +29,7 @@ class InventoryReporter(private val plugin: Watchdog) {
     private val transferQueue = ConcurrentLinkedQueue<Transfer>()
     private val removalQueue = ConcurrentLinkedQueue<Removal>()
     private val gson = Gson()
+    private val rollback = Rollback(plugin)
     private var task: BukkitTask? = null
 
     private val logEvents: Boolean get() = plugin.config.getBoolean("inventory.log-events", true)
@@ -85,17 +88,24 @@ class InventoryReporter(private val plugin: Watchdog) {
         }
 
         try {
-            val status = runBlocking {
+            val (status, responseBody) = runBlocking {
                 val response: HttpResponse = plugin.http.post(url) {
                     header(HttpHeaders.Authorization, "Bearer $token")
                     contentType(ContentType.Application.Json)
                     setBody(body)
                 }
-                response.status.value
+                response.status.value to response.bodyAsText()
             }
             if (status in 200..299) {
+                // Central applied the accepted movements and tells us which (if any) it rejected —
+                // those items weren't actually tracked, so we destroy them in-world and warn the player.
+                val rejected = parseRejected(responseBody)
+                if (rejected.isNotEmpty()) {
+                    plugin.logger.warning("[inv] central rejected ${rejected.size} transfer(s) (untracked); rolling back: $rejected")
+                    rollback.applyRejections(transfers, rejected)
+                }
                 if (logEvents) {
-                    plugin.logger.info("[inv] central accepted ${transfers.size} transfer(s) + ${removals.size} removal(s) (HTTP $status)")
+                    plugin.logger.info("[inv] central accepted ${transfers.size - rejected.size} transfer(s) + ${removals.size} removal(s) (HTTP $status, ${rejected.size} rejected)")
                 }
             } else {
                 plugin.logger.warning("[inv] central rejected the batch (HTTP $status): $body")
@@ -114,4 +124,15 @@ class InventoryReporter(private val plugin: Watchdog) {
         }
         return out
     }
+
+    /** Parses central's `{ "rejected": [{index, amount}, …] }` reply into rejections (empty on a
+     *  missing/garbled body — a rollback is never worth crashing the flush over). */
+    private fun parseRejected(body: String): List<Rejection> =
+        runCatching { gson.fromJson(body, TransfersResponse::class.java)?.rejected }
+            .getOrNull()
+            .orEmpty()
+
+    /** Central's response to `POST /inventory/transfers`: the transfers it rejected (by position in
+     *  the batch we sent) and how much of each to destroy. */
+    private data class TransfersResponse(@SerializedName("rejected") val rejected: List<Rejection>?)
 }

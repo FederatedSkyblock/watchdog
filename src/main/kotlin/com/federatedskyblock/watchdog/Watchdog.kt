@@ -1,8 +1,13 @@
 package com.federatedskyblock.watchdog
 
+import com.federatedskyblock.watchdog.inventory.CraftTracker
+import com.federatedskyblock.watchdog.inventory.EnvironmentReporter
+import com.federatedskyblock.watchdog.inventory.EnvironmentTracker
 import com.federatedskyblock.watchdog.inventory.InventoryReporter
 import com.federatedskyblock.watchdog.inventory.InventoryTracker
 import com.federatedskyblock.watchdog.inventory.IslandInventoryLoader
+import com.federatedskyblock.watchdog.inventory.MineTracker
+import com.federatedskyblock.watchdog.inventory.PlaceTracker
 import com.federatedskyblock.watchdog.inventory.SessionRegistry
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -17,6 +22,9 @@ class Watchdog : JavaPlugin(), Listener {
 
     /** Reports tracked item movements to central; started in [onEnable], stopped in [onDisable]. */
     private var inventoryReporter: InventoryReporter? = null
+
+    /** Reports player-less world changes (growth, decay, …) to central; started/stopped likewise. */
+    private var environmentReporter: EnvironmentReporter? = null
 
     override fun onLoad() {
         // Runs before any world loads or BentoBox enables. We do all island setup here, blocking,
@@ -49,6 +57,23 @@ class Watchdog : JavaPlugin(), Listener {
         reporter.start()
         inventoryReporter = reporter
 
+        // Block-action proxies, all player-authenticated (the acting player's session token is the
+        // Bearer credential): central is the sole authority for crafting, mining loot, and placement.
+        val ledger = LedgerClient(this)
+        // Craft proxy: every crafting-table craft is authorized by central before the result is granted.
+        server.pluginManager.registerEvents(CraftTracker(this, ledger, sessions, reporter), this)
+        // Mine proxy: a broken block's drops are decided by central's loot table and spawned by us.
+        server.pluginManager.registerEvents(MineTracker(this, ledger, sessions), this)
+        // Place check: a placed block is verified against the player's ledger, rolled back if unowned.
+        server.pluginManager.registerEvents(PlaceTracker(this, ledger, sessions), this)
+
+        // Environment proxy: player-less world changes (crop growth, leaf decay, …) are validated and
+        // recorded by central (island-authenticated), so they persist and feed the loot/age authority.
+        val environment = EnvironmentReporter(this)
+        server.pluginManager.registerEvents(EnvironmentTracker(this, environment), this)
+        environment.start()
+        environmentReporter = environment
+
         // /watchdog admin commands (e.g. `dump` the tracked ledger from central).
         getCommand("watchdog")?.let {
             val handler = WatchdogCommand(this)
@@ -65,8 +90,9 @@ class Watchdog : JavaPlugin(), Listener {
     }
 
     override fun onDisable() {
-        // Flush any queued transfers before the HTTP client closes.
+        // Flush any queued transfers + transitions before the HTTP client closes.
         inventoryReporter?.stop()
+        environmentReporter?.stop()
         http.close()
     }
 }

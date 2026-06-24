@@ -1,7 +1,10 @@
 package com.federatedskyblock.watchdog.inventory
 
 import org.bukkit.block.Block
-import org.bukkit.event.inventory.InventoryType
+import org.bukkit.block.Chest
+import org.bukkit.block.Container
+import org.bukkit.block.DoubleChest
+import org.bukkit.block.ShulkerBox
 import org.bukkit.inventory.Inventory
 
 /**
@@ -46,17 +49,43 @@ data class InventoryId(val kind: InventoryKind, val locator: String) {
             InventoryId(InventoryKind.CONTAINER, "${block.world.name}:${block.x}:${block.y}:${block.z}")
 
         /**
-         * The [InventoryId] for a chest [inventory], or null if it isn't a tracked block container.
-         * v1 tracks chests only (single and double; a double chest normalises to one holder location).
+         * The [InventoryId] for a **block-backed container** [inventory] (chest, barrel, furnace,
+         * hopper, dropper, dispenser, brewing stand, …), or null if it isn't one we track.
+         *
+         * Keyed by the holder block's coordinates — block containers can't move, so that's a stable
+         * lifetime identity. Returns null for inventories without stable block coords: player /
+         * crafting / anvil / merchant GUIs (no [Container] holder), and **entity** inventories like a
+         * chest minecart (which moves). [ShulkerBox] blocks are excluded on purpose — a shulker keeps
+         * the "one opaque item" model (its contents live in the item's NBT), so its placed-block form
+         * is not tracked as a separate container.
          */
         fun ofContainer(inventory: Inventory): InventoryId? {
-            if (inventory.type != InventoryType.CHEST) return null
             val location = inventory.location ?: return null
+            if (!isTrackedBlockContainer(inventory)) return null
             return InventoryId(
                 InventoryKind.CONTAINER,
                 "${location.world.name}:${location.blockX}:${location.blockY}:${location.blockZ}",
             )
         }
+
+        /** Whether [inventory] is a block container we track (any [Container]/[DoubleChest] except a
+         *  [ShulkerBox], which stays an opaque item). */
+        fun isTrackedBlockContainer(inventory: Inventory): Boolean =
+            when (inventory.holder) {
+                is ShulkerBox -> false
+                is Container -> true
+                is DoubleChest -> true
+                else -> false
+            }
+
+        /** Whether a block's state is a container we track (the break/explosion path). */
+        fun isTrackedContainer(block: Block): Boolean =
+            block.state.let { it !is ShulkerBox && it is Container }
+
+        /** The block-local contents inventory of a tracked container [Chest]s expose just this half
+         *  (`blockInventory`) to match how the world is keyed; other containers use their inventory. */
+        fun contentsOf(container: Container): Inventory =
+            (container as? Chest)?.blockInventory ?: container.inventory
 
         /**
          * Parses a container locator (`world:x:y:z`, as produced by [of]) into its parts, or null if

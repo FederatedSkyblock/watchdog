@@ -1,11 +1,15 @@
 package com.federatedskyblock.watchdog.inventory
 
 import com.google.gson.annotations.SerializedName
+import java.util.UUID
 
 /**
  * A single item movement captured on the island: [amount] of the item identified by [itemBytes]
  * moved from [from] to [to], performed by the player whose session JWT is [actorToken] (null for a
  * system event like an explosion). [label] is a human-readable item name kept only for logging.
+ *
+ * [actorId] is that player's UUID, kept **only locally** (never sent — central derives the actor from
+ * the token): it lets the reporter find and message the player if central rolls this movement back.
  */
 data class Transfer(
     val itemBytes: String,
@@ -15,6 +19,7 @@ data class Transfer(
     val fromSlot: Int?,
     val toSlot: Int?,
     val actorToken: String?,
+    val actorId: UUID?,
     val maxStackSize: Int,
     val label: String,
 ) {

@@ -3,12 +3,14 @@ package com.federatedskyblock.watchdog
 import com.federatedskyblock.watchdog.inventory.ItemCodec
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
+import com.federatedskyblock.watchdog.inventory.InventoryId
 import org.bukkit.Material
-import org.bukkit.block.Chest
+import org.bukkit.block.Container
 import org.bukkit.command.Command
 import org.bukkit.command.CommandExecutor
 import org.bukkit.command.CommandSender
 import org.bukkit.command.TabCompleter
+import org.bukkit.entity.Item
 import org.bukkit.inventory.ItemStack
 import java.util.UUID
 
@@ -17,11 +19,18 @@ import java.util.UUID
  *
  *   `/watchdog dump`        — print this island's tracked inventories and contents *as central holds
  *                             them* (the canonical ledger), with item names resolved client-side.
- *   `/watchdog dump verify` — additionally read the island's *real* inventory contents and ask central
- *                             to compare, reporting any item the ledger and the server disagree on.
+ *   `/watchdog dump verify` — additionally read the island's *real* inventory contents (chests, online
+ *                             players, and loose ground items) and diff them against the ledger
+ *                             **locally**, reporting any item the two disagree on. Central is not asked
+ *                             to compare — the dump carries each item's bytes, so the reconcile is done
+ *                             here from that plus the rendered items.
  *
- * Central calls block, so they run off the main thread (via [LedgerClient]); Bukkit inventory reads
- * for `verify` and all rendering happen on the main thread.
+ * The dump fetch blocks, so it runs off the main thread (via [LedgerClient]); the Bukkit inventory /
+ * entity reads for `verify` and all rendering happen on the main thread.
+ *
+ * Limit: matching is by the items' serialized bytes (NBT-accurate), not central's canonical hash, so
+ * an un-upgraded seed item (still stored as world-NBT, never touched by a player) or items from a
+ * different Minecraft data version can show as spurious discrepancies until normalized.
  */
 class WatchdogCommand(private val plugin: Watchdog) : CommandExecutor, TabCompleter {
 
@@ -80,53 +89,77 @@ class WatchdogCommand(private val plugin: Watchdog) : CommandExecutor, TabComple
 
     // --- dump verify -------------------------------------------------------
 
-    /** Gathers real contents for each tracked inventory (main thread), then asks central to compare. */
+    /**
+     * Gathers each tracked inventory's real contents and diffs them against the ledger (the [dump]),
+     * **locally** — no central round-trip. All on the main thread (Bukkit reads).
+     */
     private fun startVerify(sender: CommandSender, dump: DumpResponse) {
-        val real = ArrayList<VerifyInventory>()
+        val diffs = ArrayList<InventoryDiff>()
         val skipped = ArrayList<String>()
         for (inv in dump.inventories) {
             when (val gathered = gatherReal(inv)) {
-                is Gather.Items -> real.add(VerifyInventory(inv.kind, inv.locator, gathered.items))
+                is Gather.Items -> diffs.add(diff(inv, gathered.stacks))
                 is Gather.Skip -> skipped.add("${header(inv.kind, inv.locator)} — ${gathered.reason}")
             }
         }
-
-        sender.sendMessage(Component.text("Verifying ${real.size} inventory(ies) against the server…", NamedTextColor.GRAY))
-        runAsync {
-            val result = client.verify(VerifyRequest(real))
-            runMain { renderVerify(sender, dump.islandId, result, skipped) }
-        }
+        renderVerify(sender, dump.islandId, diffs, skipped)
     }
 
-    private fun renderVerify(sender: CommandSender, islandId: Long, result: Outcome<VerifyResponse>, skipped: List<String>) {
-        when (result) {
-            is Outcome.Err -> sender.sendMessage(error("verify failed: ${result.message}"))
-            is Outcome.Ok -> {
-                sender.sendMessage(Component.text("Inventory verify — island $islandId", NamedTextColor.GOLD))
-                var mismatches = 0
-                for (inv in result.value.inventories) {
-                    if (inv.discrepancies.isEmpty()) continue
-                    mismatches += inv.discrepancies.size
-                    sender.sendMessage(Component.text(header(inv.kind, inv.locator), NamedTextColor.YELLOW))
-                    for (d in inv.discrepancies) {
-                        sender.sendMessage(
-                            Component.text("  ✗ ", NamedTextColor.RED)
-                                .append(itemName(d.itemId, d.itemHash).color(NamedTextColor.WHITE))
-                                .append(Component.text("  central=${d.central} server=${d.server}", NamedTextColor.RED)),
-                        )
-                    }
-                }
-                for (skip in skipped) {
-                    sender.sendMessage(Component.text("  skipped ", NamedTextColor.DARK_GRAY).append(Component.text(skip, NamedTextColor.DARK_GRAY)))
-                }
-                val summary = if (result.value.ok && mismatches == 0) {
-                    Component.text("✓ ledger matches the server", NamedTextColor.GREEN)
-                } else {
-                    Component.text("✗ $mismatches mismatch(es)", NamedTextColor.RED)
-                }
-                sender.sendMessage(summary)
+    /**
+     * Diffs one inventory's ledger contents (from the dump) against its real [real] contents. Both
+     * sides are keyed by the items' serialized identity (the ledger item is rendered first via
+     * [ItemCodec.render], the real stack encoded via [ItemCodec.encodeIdentity]) so equal items land
+     * on the same key. Reports each item whose summed ledger quantity differs from the real one.
+     */
+    private fun diff(inv: DumpInventory, real: List<ItemStack>): InventoryDiff {
+        val ledgerQty = HashMap<String, Long>()
+        val realQty = HashMap<String, Long>()
+        val labels = LinkedHashMap<String, Component>()
+
+        for (item in inv.items) {
+            val rendered = ItemCodec.render(item.itemBytes, item.itemId, 1)
+            val key = rendered?.let { ItemCodec.encodeIdentity(it) } ?: "hash:${item.itemHash}"
+            ledgerQty.merge(key, item.quantity) { a, b -> a + b }
+            labels.putIfAbsent(key, itemName(item.itemId, item.itemHash))
+        }
+        for (stack in real) {
+            val key = ItemCodec.encodeIdentity(stack)
+            realQty.merge(key, stack.amount.toLong()) { a, b -> a + b }
+            labels.putIfAbsent(key, itemName(stack.type.key.toString(), ""))
+        }
+
+        val discrepancies = labels.keys.mapNotNull { key ->
+            val central = ledgerQty[key] ?: 0
+            val server = realQty[key] ?: 0
+            if (central != server) Discrepancy(labels.getValue(key), central, server) else null
+        }
+        return InventoryDiff(inv.kind, inv.locator, discrepancies)
+    }
+
+    private fun renderVerify(sender: CommandSender, islandId: Long, diffs: List<InventoryDiff>, skipped: List<String>) {
+        sender.sendMessage(Component.text("Inventory verify — island $islandId", NamedTextColor.GOLD))
+        var mismatches = 0
+        for (inv in diffs) {
+            if (inv.discrepancies.isEmpty()) continue
+            mismatches += inv.discrepancies.size
+            sender.sendMessage(Component.text(header(inv.kind, inv.locator), NamedTextColor.YELLOW))
+            for (d in inv.discrepancies) {
+                sender.sendMessage(
+                    Component.text("  ✗ ", NamedTextColor.RED)
+                        .append(d.label.color(NamedTextColor.WHITE))
+                        .append(Component.text("  central=${d.central} server=${d.server}", NamedTextColor.RED)),
+                )
             }
         }
+        for (skip in skipped) {
+            sender.sendMessage(Component.text("  skipped ", NamedTextColor.DARK_GRAY).append(Component.text(skip, NamedTextColor.DARK_GRAY)))
+        }
+        val summary = if (mismatches == 0) {
+            Component.text("✓ ledger matches the server", NamedTextColor.GREEN)
+        } else {
+            Component.text("✗ $mismatches mismatch(es)", NamedTextColor.RED)
+        }
+        sender.sendMessage(summary)
     }
 
     /** Reads the real contents of one tracked inventory, or explains why it can't. */
@@ -137,7 +170,7 @@ class WatchdogCommand(private val plugin: Watchdog) : CommandExecutor, TabComple
             when {
                 uuid == null -> Gather.Skip("invalid player id")
                 player == null -> Gather.Skip("player offline")
-                else -> Gather.Items(snapshot(player.inventory.storageContents))
+                else -> Gather.Items(stacks(player.inventory.storageContents))
             }
         }
         "container" -> {
@@ -152,22 +185,27 @@ class WatchdogCommand(private val plugin: Watchdog) : CommandExecutor, TabComple
                 when {
                     world == null || x == null || y == null || z == null -> Gather.Skip("bad coords / world")
                     !world.isChunkLoaded(x shr 4, z shr 4) -> Gather.Skip("chunk not loaded")
-                    else -> when (val chest = world.getBlockAt(x, y, z).state) {
-                        is Chest -> Gather.Items(snapshot(chest.blockInventory.contents))
-                        else -> Gather.Skip("not a chest")
+                    else -> when (val container = world.getBlockAt(x, y, z).state) {
+                        is Container -> Gather.Items(stacks(InventoryId.contentsOf(container).contents))
+                        else -> Gather.Skip("not a container")
                     }
                 }
             }
         }
+        // The ground pool's real contents are every loose item entity across the island's worlds.
+        "ground" -> Gather.Items(groundStacks())
         else -> Gather.Skip("unsupported kind '${inv.kind}'")
     }
 
-    private fun snapshot(stacks: Array<ItemStack?>): List<VerifyItem> =
-        stacks.asSequence()
-            .filterNotNull()
-            .filter { !it.type.isAir }
-            .map { VerifyItem(ItemCodec.encodeIdentity(it), it.amount) }
-            .toList()
+    private fun stacks(contents: Array<ItemStack?>): List<ItemStack> =
+        contents.filterNotNull().filter { !it.type.isAir && it.amount > 0 }
+
+    /** Every loose ground item across the server's worlds (the ground pool is per-island, not per-world). */
+    private fun groundStacks(): List<ItemStack> =
+        plugin.server.worlds
+            .flatMap { it.getEntitiesByClass(Item::class.java) }
+            .map { it.itemStack }
+            .filter { !it.type.isAir && it.amount > 0 }
 
     // --- helpers -----------------------------------------------------------
 
@@ -190,7 +228,13 @@ class WatchdogCommand(private val plugin: Watchdog) : CommandExecutor, TabComple
     private fun runMain(block: () -> Unit) = plugin.server.scheduler.runTask(plugin, Runnable(block))
 
     private sealed interface Gather {
-        data class Items(val items: List<VerifyItem>) : Gather
+        data class Items(val stacks: List<ItemStack>) : Gather
         data class Skip(val reason: String) : Gather
     }
+
+    /** One inventory's local diff result: the items whose ledger quantity disagrees with the server. */
+    private data class InventoryDiff(val kind: String, val locator: String, val discrepancies: List<Discrepancy>)
+
+    /** A single mismatch: [label] of the item, what the ledger holds ([central]) vs the server ([server]). */
+    private data class Discrepancy(val label: Component, val central: Long, val server: Long)
 }

@@ -2,13 +2,12 @@ package com.federatedskyblock.watchdog.inventory
 
 import com.federatedskyblock.watchdog.Watchdog
 import org.bukkit.block.Block
-import org.bukkit.block.Chest
+import org.bukkit.block.Container
 import org.bukkit.entity.Item
 import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
-import org.bukkit.event.block.BlockBreakEvent
 import org.bukkit.event.block.BlockExplodeEvent
 import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.entity.EntityPickupItemEvent
@@ -17,6 +16,7 @@ import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.inventory.InventoryAction
 import org.bukkit.event.inventory.InventoryClickEvent
 import org.bukkit.event.inventory.InventoryDragEvent
+import org.bukkit.event.inventory.InventoryMoveItemEvent
 import org.bukkit.event.player.PlayerDropItemEvent
 import org.bukkit.inventory.ItemStack
 import java.util.UUID
@@ -54,6 +54,10 @@ class InventoryTracker(
 
     private val logEvents: Boolean get() = plugin.config.getBoolean("inventory.log-events", true)
     private val reportRemovals: Boolean get() = plugin.config.getBoolean("inventory.report-removals", true)
+
+    /** Track hopper/dropper/dispenser auto-moves. High-frequency (a hopper can move every tick), so it
+     *  can flood central on busy redstone farms — toggle off if that becomes a problem. */
+    private val trackAutomation: Boolean get() = plugin.config.getBoolean("inventory.track-automation", true)
 
     /**
      * Per-player server tick at which we recorded a drop from an inventory click. A GUI drop (Q on a
@@ -100,11 +104,11 @@ class InventoryTracker(
         }
     }
 
-    /** A container block is broken by a player: its contents leave the tracked chest (-> ground). */
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onBlockBreak(event: BlockBreakEvent) {
-        debitContainerBlock(event.block, "BREAK", event.player)
-    }
+    // A container broken by a **player** is handled by the mine proxy now: the watchdog cancels the
+    // vanilla drop and central (which knows the container's contents from its own ledger) moves them to
+    // the ground pool and returns them to spawn (see MineTracker / `/block/mine`). So there is no
+    // `onBlockBreak` container debit here — that would double-count with central. Explosions have no
+    // mine proxy, so they keep debiting their contents below.
 
     /** Containers destroyed by an entity explosion (creeper, TNT, …): debit each chest's contents. */
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -288,19 +292,41 @@ class InventoryTracker(
     // --- Shared --------------------------------------------------------------
 
     /**
-     * Debits every stack in a chest [block] out to the ground, removing that container's contents
-     * from the ledger. v1 tracks chests only; for a double chest we read just this half's slots
-     * (`blockInventory`) and key by the broken block's coordinates, matching how the world is seeded.
+     * Debits every stack in a tracked container [block] out to the ground, removing that container's
+     * contents from the ledger. Works for any block container (chest, barrel, furnace, hopper, …); a
+     * [org.bukkit.block.ShulkerBox] is skipped (its contents go back into the dropped item, not the
+     * ground). For a double chest we read just this half's slots and key by the broken block's
+     * coordinates, matching how the world is seeded.
      */
     private fun debitContainerBlock(block: Block, context: String, actor: Player?) {
-        val chest = block.state as? Chest ?: return
+        if (!InventoryId.isTrackedContainer(block)) return
+        val container = block.state as? Container ?: return
         val containerId = InventoryId.of(block)
-        val contents = chest.blockInventory.contents
+        val contents = InventoryId.contentsOf(container).contents
         for ((slot, stack) in contents.withIndex()) {
             if (stack != null) {
                 capture(context, stack, stack.amount, containerId, InventoryId.GROUND, actor, fromSlot = slot)
             }
         }
+    }
+
+    // --- Automated transfers (hopper / dropper / dispenser) ----------------
+
+    /**
+     * A hopper/dropper/dispenser moves an item between two inventories with no player involved. When
+     * **both** sides are tracked block containers we record it as a system movement (no actor), so the
+     * ledger follows automation just like manual moves. If either side isn't a tracked block container
+     * (e.g. a chest minecart, or the destination's a non-container), we skip it — there's no untracked
+     * "container" sink, and these exotic cases would only cause minor drift (revisit if needed).
+     */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun onInventoryMoveItem(event: InventoryMoveItemEvent) {
+        if (!trackAutomation) return
+        val from = InventoryId.ofContainer(event.source) ?: return
+        val to = InventoryId.ofContainer(event.destination) ?: return
+        if (from == to) return
+        val stack = event.item
+        capture("AUTO", stack, stack.amount, from, to, actor = null)
     }
 
     /**
@@ -335,6 +361,7 @@ class InventoryTracker(
             fromSlot = fromSlot,
             toSlot = toSlot,
             actorToken = actorToken,
+            actorId = actor?.uniqueId,
             maxStackSize = stack.maxStackSize,
             label = ItemCodec.describe(stack),
         )

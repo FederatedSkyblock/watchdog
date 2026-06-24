@@ -14,8 +14,9 @@ import io.ktor.http.contentType
 import kotlinx.coroutines.runBlocking
 
 /**
- * Talks to central's read-side inventory ledger endpoints on behalf of `/watchdog dump[ verify]`.
- * Both calls block, so invoke them off the main thread. Authentication is the island token.
+ * Talks to central's inventory-ledger endpoints: the read side for `/watchdog dump[ verify]` and the
+ * craft proxy (`POST /inventory/craft`). All calls block, so invoke them off the main thread.
+ * Authentication is the island token (the craft also carries the acting player's session token).
  */
 class LedgerClient(private val plugin: Watchdog) {
 
@@ -78,20 +79,39 @@ class LedgerClient(private val plugin: Watchdog) {
         }
     }
 
-    /** `POST /inventory/verify` — compare a real-contents snapshot against the stored ledger. */
-    fun verify(request: VerifyRequest): Outcome<VerifyResponse> {
-        val (baseUrl, token) = creds() ?: return Outcome.Err("this server isn't paired with central")
+    /** `POST /inventory/craft` — ask central to authorize a craft (verify ingredients + mint result),
+     *  returning how many crafts it approved and the per-craft result count. */
+    fun craft(request: CraftRequest, sessionToken: String): Outcome<CraftResponse> =
+        playerPost("/inventory/craft", request, sessionToken, CraftResponse::class.java)
+
+    /** `POST /block/mine` — ask central what the broken block's loot table drops (it mints them into
+     *  the ground pool); the watchdog spawns the returned drops in-world. */
+    fun mine(request: MineRequest, sessionToken: String): Outcome<MineResponse> =
+        playerPost("/block/mine", request, sessionToken, MineResponse::class.java)
+
+    /** `POST /block/place` — ask central whether the player owned the block they placed (and debit it).
+     *  A rejected place is rolled back by un-placing the block + removing it from the player. */
+    fun place(request: PlaceRequest, sessionToken: String): Outcome<PlaceResponse> =
+        playerPost("/block/place", request, sessionToken, PlaceResponse::class.java)
+
+    /**
+     * POSTs [body] to a **player-authenticated** central route: the player's session token is the
+     * `Bearer` credential (it both authenticates the request and names the actor + island), so these
+     * actions carry no island token. Blocks; call off the main thread.
+     */
+    private fun <T> playerPost(path: String, body: Any, sessionToken: String, type: Class<T>): Outcome<T> {
+        val baseUrl = CentralConfig.baseUrl(plugin) ?: return Outcome.Err("this server isn't paired with central")
         return try {
             runBlocking {
-                val response: HttpResponse = plugin.http.post("$baseUrl/inventory/verify") {
-                    header(HttpHeaders.Authorization, "Bearer $token")
+                val response: HttpResponse = plugin.http.post("$baseUrl$path") {
+                    header(HttpHeaders.Authorization, "Bearer $sessionToken")
                     contentType(ContentType.Application.Json)
-                    setBody(gson.toJson(request))
+                    setBody(gson.toJson(body))
                 }
                 if (response.status.value != 200) {
                     Outcome.Err("central returned HTTP ${response.status.value}")
                 } else {
-                    Outcome.Ok(gson.fromJson(response.bodyAsText(), VerifyResponse::class.java))
+                    Outcome.Ok(gson.fromJson(response.bodyAsText(), type))
                 }
             }
         } catch (e: Exception) {
@@ -129,39 +149,92 @@ data class DumpItem(
     val slot: Int = 0,
     @SerializedName("item_id") val itemId: String? = null,
     @SerializedName("item_hash") val itemHash: String = "",
+    @SerializedName("item_bytes") val itemBytes: String = "",
     val quantity: Long = 0,
 )
 
-data class VerifyRequest(val inventories: List<VerifyInventory>)
+// --- Craft proxy (POST /inventory/craft) -----------------------------------
+// Central is the sole crafting authority: it identifies the recipe from the grid, decides the result,
+// and (on commit) burns the ingredients + mints the result. The island sends no recipe id or result.
+// Player-authenticated: the acting player's session token is the Bearer credential, not in the body.
 
-data class VerifyInventory(
-    val kind: String,
-    val locator: String,
-    val items: List<VerifyItem>,
+data class CraftRequest(
+    /** Grid dimensions: 2×2 (the inventory grid) or 3×3 (a crafting table). */
+    val width: Int,
+    val height: Int,
+    /** The crafting grid **row-major**, position-preserving: `width*height` cells, each the item in
+     *  that slot or `null` for an empty slot. Shape is load-bearing (a stick vs. a pressure plate),
+     *  so the layout is sent verbatim rather than collapsed to a list of occupied stacks. */
+    val grid: List<CraftGridItem?>,
+    @SerializedName("requested_crafts") val requestedCrafts: Int,
+    /** false = preview (decide the result, change nothing); true = the take (apply to the ledger). */
+    val commit: Boolean,
 )
 
-data class VerifyItem(
+data class CraftGridItem(
     @SerializedName("item_bytes") val itemBytes: String,
-    val amount: Int,
 )
 
-data class VerifyResponse(
-    val ok: Boolean = false,
-    val inventories: List<VerifyInventoryResult> = emptyList(),
+data class CraftResponse(
+    @SerializedName("authorized_crafts") val authorizedCrafts: Int = 0,
+    /** The item to show/grant (the recipe's result), or `minecraft:barrier` when central denies it. */
+    @SerializedName("result_id") val resultId: String = "minecraft:barrier",
+    @SerializedName("result_count") val resultCount: Int = 0,
 )
 
-data class VerifyInventoryResult(
-    val kind: String = "",
-    val locator: String = "",
-    val discrepancies: List<Discrepancy> = emptyList(),
+// --- Mine proxy (POST /block/mine) -----------------------------------------
+// Central is the sole loot AND block authority: it reads the block at the coordinate from its own
+// synced map (so a command-placed block can't be mined for loot), evaluates the canonical loot table
+// for ITS block, mints the drops, and records the break. The tool is sent as bytes so central can
+// confirm it's in the player's tracked inventory and read its real enchantments. Player-authenticated.
+
+data class MineRequest(
+    val world: String,
+    val x: Int,
+    val y: Int,
+    val z: Int,
+    /** Base64 of the mining tool's serializeAsBytes (single-count), or null for bare hand. */
+    @SerializedName("tool_bytes") val toolBytes: String?,
+    /** Block-state properties (`age` -> `7`) — for `block_state_property` loot conditions. */
+    @SerializedName("block_states") val blockStates: Map<String, String>,
+    /** Whether the tool was adequate to drop anything (vanilla's "correct tool for drops" gate). */
+    @SerializedName("correct_tool") val correctTool: Boolean,
 )
 
-data class Discrepancy(
+/** [restoreBlock] = central rejected the mine but the block was legit (untracked tool) — put it back.
+ *  [containerDrops] = a mined container's contents, which central moved to the ground pool and we spawn
+ *  (carried with full item bytes, so enchanted/named contents render correctly). */
+data class MineResponse(
+    val drops: List<MineDrop> = emptyList(),
+    @SerializedName("container_drops") val containerDrops: List<ContainerDrop> = emptyList(),
+    @SerializedName("restore_block") val restoreBlock: Boolean = false,
+)
+
+data class MineDrop(val id: String = "", val count: Int = 0)
+
+data class ContainerDrop(
+    @SerializedName("item_bytes") val itemBytes: String = "",
     @SerializedName("item_id") val itemId: String? = null,
-    @SerializedName("item_hash") val itemHash: String = "",
-    val central: Long = 0,
-    val server: Long = 0,
+    val count: Int = 0,
 )
+
+// --- Place check (POST /block/place) ---------------------------------------
+// A placed block is a verified pure debit: central checks the player owned it, debits one, and records
+// the placement (so it persists + a later mine is legitimate), else rejects so the watchdog un-places
+// it. Player-authenticated.
+
+data class PlaceRequest(
+    @SerializedName("item_bytes") val itemBytes: String,
+    @SerializedName("max_stack_size") val maxStackSize: Int,
+    val world: String,
+    val x: Int,
+    val y: Int,
+    val z: Int,
+    /** The placed block's full state string (`minecraft:oak_stairs[facing=east]`). */
+    @SerializedName("block_data") val blockData: String,
+)
+
+data class PlaceResponse(val accepted: Boolean = true)
 
 data class PlayerInventoryResponse(val items: List<PlayerItem> = emptyList())
 

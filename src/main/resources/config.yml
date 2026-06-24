@@ -20,6 +20,36 @@ inventory:
   # events. These don't change inventory totals (ground items already left the ledger when dropped);
   # they're an audit stream. Can be high-volume on item-heavy islands (mob farms) — disable to mute.
   report-removals: true
+  # Track hopper/dropper/dispenser auto-moves between tracked containers (so the ledger follows
+  # automation, not just manual moves). A hopper can move an item every tick, so this can be
+  # high-volume on busy redstone contraptions — disable if it floods central.
+  track-automation: true
+  # Remove the server's own CRAFTING recipes on load so central is the SOLE crafting authority: the
+  # watchdog previews/commits every craft through central (POST /inventory/craft). Only shaped/
+  # shapeless crafting is removed; smelting/smithing/stonecutting stay vanilla until they're proxied
+  # too. Disabling this restores vanilla crafting and turns the craft proxy off — only do that if you
+  # don't want crafts verified.
+  clear-recipes: true
+  # Proxy block MINING through central: cancel a broken block's natural drops and let central evaluate
+  # the canonical loot table (silk touch, fortune, crop age, …), mint the result into the ground pool,
+  # and return the drops for the watchdog to spawn. Disabling restores vanilla drops (unminted, so
+  # picking them up is rejected + destroyed) — only do that if you don't want loot verified.
+  track-mining: true
+  # Verify block PLACEMENT against the player's ledger: a placed block is a debit of the held item, so
+  # central checks the player owns it. If not (an untracked / duped block) the placement is rolled back
+  # (the block is un-placed and removed from the player). Disable to allow placing unverified blocks.
+  track-placing: true
+
+environment:
+  # Proxy player-less world changes (crop GROWTH, leaf DECAY, and — as more are added — generators,
+  # fluids, sapling->tree) through central (POST /block/environment, island-authenticated). Central
+  # validates each against vanilla rules using its OWN map, records the accepted ones (so they persist
+  # across an island restart and a later mine reads central's own crop age), and mints any drops
+  # (decayed-leaf saplings/apples) into the ground pool so they're collectible. Disabling restores
+  # fully-vanilla growth/decay — grown crops/decayed-leaf drops are then untracked (decay drops are
+  # destroyed on pickup, like other untracked loot), and a mine falls back to trusting the island's
+  # reported crop age. Only shaped families central models are intercepted; others stay vanilla.
+  track: true
 
 session:
   # Reject players who don't arrive with a valid island-session token (minted by the lobby, carried

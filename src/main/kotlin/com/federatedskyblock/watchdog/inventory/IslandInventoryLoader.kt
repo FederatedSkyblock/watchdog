@@ -5,16 +5,16 @@ import com.federatedskyblock.watchdog.LedgerClient
 import com.federatedskyblock.watchdog.Outcome
 import com.federatedskyblock.watchdog.Watchdog
 import org.bukkit.World
-import org.bukkit.block.Chest
+import org.bukkit.block.Container
 
 /**
- * Renders the island's chests from central's ledger on boot. The island server keeps no authoritative
- * inventory state — central is the source of truth and just *sends* the contents; the watchdog applies
- * them (clear + fill each chest). Central seeds its own ledger from its stored world, so the watchdog
- * never has to report initial contents.
+ * Renders the island's containers from central's ledger on boot. The island server keeps no
+ * authoritative inventory state — central is the source of truth and just *sends* the contents; the
+ * watchdog applies them (clear + fill each container: chest, barrel, furnace, …). Central seeds its
+ * own ledger from its stored world, so the watchdog never has to report initial contents.
  *
  * Runs a short while after enable so BentoBox has loaded the island world and its spawn chunks (which
- * hold the chests) are present.
+ * hold the containers) are present.
  */
 class IslandInventoryLoader(
     private val plugin: Watchdog,
@@ -52,15 +52,15 @@ class IslandInventoryLoader(
                     val loc = InventoryId.parseContainer(c.locator) ?: continue
                     if (loc.world != world.name) continue
                     world.getChunkAt(loc.x shr 4, loc.z shr 4) // ensure loaded
-                    // getState(false) = the LIVE block state (not a snapshot), so blockInventory edits
-                    // hit the real chest immediately. Do NOT call update(): on a snapshot it would
+                    // getState(false) = the LIVE block state (not a snapshot), so inventory edits hit
+                    // the real container immediately. Do NOT call update(): on a snapshot it would
                     // write the captured (default) inventory back, reverting our changes.
-                    val chest = world.getBlockAt(loc.x, loc.y, loc.z).getState(false) as? Chest
-                    if (chest == null) {
-                        plugin.logger.warning("[inv] ledger container ${c.locator} is not a chest in-world; skipped")
+                    val container = world.getBlockAt(loc.x, loc.y, loc.z).getState(false) as? Container
+                    if (container == null) {
+                        plugin.logger.warning("[inv] ledger container ${c.locator} is not a container in-world; skipped")
                         continue
                     }
-                    val inv = chest.blockInventory
+                    val inv = InventoryId.contentsOf(container)
                     inv.clear()
                     for (item in c.items) {
                         val stack = ItemCodec.render(item.itemBytes, item.itemId, item.quantity) ?: continue
@@ -69,7 +69,7 @@ class IslandInventoryLoader(
                     rendered++
                 }
                 if (plugin.config.getBoolean("inventory.log-events", true)) {
-                    plugin.logger.info("[inv] rendered $rendered chest(s) from central's ledger")
+                    plugin.logger.info("[inv] rendered $rendered container(s) from central's ledger")
                 }
             }
         }
