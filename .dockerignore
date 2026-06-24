@@ -1,0 +1,6 @@
+# Used when this repo is consumed as a local build context by island-server (WATCHDOG_SOURCE=local).
+.git
+.gradle
+.idea
+.kotlin
+build

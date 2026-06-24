@@ -4,3 +4,14 @@ version: '${version}'
 main: com.federatedskyblock.watchdog.Watchdog
 api-version: '1.21'
 load: POSTWORLD
+
+commands:
+  watchdog:
+    description: FederatedSkyblock island-server admin commands.
+    usage: /watchdog dump
+    permission: watchdog.admin
+
+permissions:
+  watchdog.admin:
+    description: Use /watchdog admin commands (e.g. dump the tracked inventory ledger).
+    default: op

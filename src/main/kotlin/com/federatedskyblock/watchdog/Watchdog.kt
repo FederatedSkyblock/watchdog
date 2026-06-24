@@ -1,97 +1,72 @@
 package com.federatedskyblock.watchdog
 
-import net.kyori.adventure.text.Component
-import net.kyori.adventure.text.format.NamedTextColor
-import org.bukkit.entity.Player
-import org.bukkit.event.EventHandler
-import org.bukkit.event.EventPriority
+import com.federatedskyblock.watchdog.inventory.InventoryReporter
+import com.federatedskyblock.watchdog.inventory.InventoryTracker
+import com.federatedskyblock.watchdog.inventory.IslandInventoryLoader
+import com.federatedskyblock.watchdog.inventory.SessionRegistry
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import kotlinx.coroutines.runBlocking
 import org.bukkit.event.Listener
-import org.bukkit.event.player.PlayerCommandPreprocessEvent
-import org.bukkit.event.player.PlayerJoinEvent
-import org.bukkit.event.player.PlayerMoveEvent
-import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.plugin.java.JavaPlugin
-import java.util.UUID
 
 class Watchdog : JavaPlugin(), Listener {
 
-    /** Players currently held in the "island is initializing" lock (frozen, no commands). */
-    private val frozen = HashSet<UUID>()
+    /** Shared Ktor coroutine client for all central API calls. */
+    val http: HttpClient = HttpClient(CIO)
 
-    private val initMessage =
-        Component.text("Your island is being initialized. Please wait", NamedTextColor.YELLOW)
+    /** Reports tracked item movements to central; started in [onEnable], stopped in [onDisable]. */
+    private var inventoryReporter: InventoryReporter? = null
 
-    override fun onEnable() {
-        server.pluginManager.registerEvents(this, this)
-        // Anyone already online when the plugin (re)loads gets locked too.
-        server.onlinePlayers.forEach(::freeze)
-    }
+    override fun onLoad() {
+        // Runs before any world loads or BentoBox enables. We do all island setup here, blocking,
+        // because everything must be on disk before BentoBox loads its worlds — and the server isn't
+        // accepting players yet, so hanging startup is harmless.
 
-    override fun onDisable() {
-        server.onlinePlayers.forEach(::unfreeze)
-        frozen.clear()
-    }
-
-    // --- Lock players on connect -----------------------------------------------------------------
-
-    @EventHandler
-    fun onJoin(event: PlayerJoinEvent) {
-        freeze(event.player)
-    }
-
-    @EventHandler
-    fun onQuit(event: PlayerQuitEvent) {
-        frozen.remove(event.player.uniqueId)
-    }
-
-    /**
-     * Freeze the player where they are (in the void world) and tell them their island is being set
-     * up. Gravity is disabled and they are put into a stationary hover so they don't fall through
-     * the void; head rotation is still allowed (see [onMove]). Call [unfreeze] once the island is
-     * ready to release them.
-     */
-    private fun freeze(player: Player) {
-        frozen.add(player.uniqueId)
-        player.isInvulnerable = true
-        player.setGravity(false)
-        player.allowFlight = true
-        player.isFlying = true
-        player.walkSpeed = 0f
-        player.flySpeed = 0f
-        player.sendMessage(initMessage)
-    }
-
-    private fun unfreeze(player: Player) {
-        frozen.remove(player.uniqueId)
-        player.isInvulnerable = false
-        player.setGravity(true)
-        player.isFlying = false
-        player.allowFlight = false
-        player.walkSpeed = 0.2f
-        player.flySpeed = 0.1f
-    }
-
-    // --- Enforce the lock ------------------------------------------------------------------------
-
-    /** Cancel any positional movement while frozen, but keep head rotation responsive. */
-    @EventHandler(priority = EventPriority.LOWEST)
-    fun onMove(event: PlayerMoveEvent) {
-        if (event.player.uniqueId !in frozen) return
-        val from = event.from
-        val to = event.to
-        if (from.x != to.x || from.y != to.y || from.z != to.z) {
-            event.to = from.clone().apply {
-                yaw = to.yaw
-                pitch = to.pitch
+        saveDefaultConfig()
+        WorldConfig.apply(this)
+        runBlocking {
+            // If unpaired, drive the interactive pairing to completion first (prints the code, polls
+            // for the result). This blocks startup until a player runs /pair <code> in the lobby.
+            if (CentralConfig.token(this@Watchdog) == null) {
+                PairingFlow(this@Watchdog).run()
             }
+            // Now download & deploy the island from central — still before BentoBox loads worlds, so
+            // no restart is needed.
+            IslandSync.provision(this@Watchdog)
         }
     }
 
-    /** Block every command a frozen player tries to run. */
-    @EventHandler(priority = EventPriority.LOWEST)
-    fun onCommand(event: PlayerCommandPreprocessEvent) {
-        if (event.player.uniqueId !in frozen) return
-        event.isCancelled = true
-        event.player.sendMessage(initMessage)
+    override fun onEnable() {
+        // Tracks each online player's session token (read from their transfer cookie on join), used to
+        // attribute the item movements they cause.
+        val sessions = SessionRegistry()
+        server.pluginManager.registerEvents(PlayerJoinListener(this, sessions), this)
+
+        // Inventory tracking: capture item movements and report them to central's item ledger.
+        val reporter = InventoryReporter(this)
+        server.pluginManager.registerEvents(InventoryTracker(this, reporter, sessions), this)
+        reporter.start()
+        inventoryReporter = reporter
+
+        // /watchdog admin commands (e.g. `dump` the tracked ledger from central).
+        getCommand("watchdog")?.let {
+            val handler = WatchdogCommand(this)
+            it.setExecutor(handler)
+            it.tabCompleter = handler
+        }
+
+        // Seed central from the deployed world (first boot) and rebuild chests from the ledger.
+        IslandInventoryLoader(this, LedgerClient(this)).scheduleOnBoot()
+
+        val baseUrl = CentralConfig.baseUrl(this)
+        val paired = CentralConfig.token(this) != null
+        logger.info("FederatedSkyblock: central API = ${baseUrl ?: "<unset>"} (paired = $paired)")
+    }
+
+    override fun onDisable() {
+        // Flush any queued transfers before the HTTP client closes.
+        inventoryReporter?.stop()
+        http.close()
     }
 }

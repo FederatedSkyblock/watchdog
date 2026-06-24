@@ -1,0 +1,37 @@
+# Watchdog configuration.
+central:
+  # Base URL of the central API. Overridable at runtime with the CENTRAL_BASE_URL env var
+  # (handy in Docker, where "localhost" is the container itself — use the host/gateway instead).
+  base-url: "http://localhost:8080"
+  # The signed JWT issued to this island server when it paired with central. It identifies the
+  # owning player, so central knows which island to serve. Overridable with the CENTRAL_TOKEN env
+  # var. Leave empty for an unpaired/new island — BSkyBlock will generate a fresh classic island.
+  token: ""
+
+inventory:
+  # The inventory tracker reports every item movement (pickup, drop, chest <-> player) to central,
+  # which keeps the canonical per-inventory item ledger.
+  # How often (seconds) queued transfers are flushed to central in a batch.
+  flush-seconds: 2
+  # Log every captured transfer (item, amount, from -> to) and every batch sent to central. Very
+  # verbose; on by default so the ledger pipeline is easy to follow while it's young.
+  log-events: true
+  # Report items that leave existence (despawn, void, clearlag, explosion) to central as removal
+  # events. These don't change inventory totals (ground items already left the ledger when dropped);
+  # they're an audit stream. Can be high-volume on item-heavy islands (mob farms) — disable to mute.
+  report-removals: true
+
+session:
+  # Reject players who don't arrive with a valid island-session token (minted by the lobby, carried
+  # in their transfer cookie, and verified by central). This stops anyone from joining an island
+  # server directly and bypassing the network. Disable only for local testing without a lobby.
+  require: true
+
+island:
+  # The BSkyBlock overworld synced from central. Only this world is downloaded/deployed.
+  world-name: "bskyblock_world"
+  # Whether BSkyBlock should generate the island nether / end worlds. These default to off so the
+  # overworld (bskyblock_world) is the only island world. Overridable per-deployment from
+  # docker-compose.yml with the BSKYBLOCK_NETHER / BSKYBLOCK_END env vars ("true"/"false").
+  nether: false
+  end: false
