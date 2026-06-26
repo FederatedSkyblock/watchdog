@@ -1,6 +1,7 @@
 package com.federatedskyblock.watchdog
 
 import com.federatedskyblock.watchdog.inventory.CraftTracker
+import com.federatedskyblock.watchdog.inventory.EnvironmentProber
 import com.federatedskyblock.watchdog.inventory.EnvironmentReporter
 import com.federatedskyblock.watchdog.inventory.EnvironmentTracker
 import com.federatedskyblock.watchdog.inventory.InventoryReporter
@@ -25,6 +26,9 @@ class Watchdog : JavaPlugin(), Listener {
 
     /** Reports player-less world changes (growth, decay, …) to central; started/stopped likewise. */
     private var environmentReporter: EnvironmentReporter? = null
+
+    /** Fetches a fresh temporal probe token from central every game second; started/stopped with the environment reporter. */
+    private var environmentProber: EnvironmentProber? = null
 
     override fun onLoad() {
         // Runs before any world loads or BentoBox enables. We do all island setup here, blocking,
@@ -69,9 +73,14 @@ class Watchdog : JavaPlugin(), Listener {
 
         // Environment proxy: player-less world changes (crop growth, leaf decay, …) are validated and
         // recorded by central (island-authenticated), so they persist and feed the loot/age authority.
-        val environment = EnvironmentReporter(this)
+        // The prober fetches a signed temporal token from central every game second; that token anchors
+        // elapsed-time calculations so the island can't inflate intervals by delaying batch submissions.
+        val prober = EnvironmentProber(this)
+        val environment = EnvironmentReporter(this, prober)
         server.pluginManager.registerEvents(EnvironmentTracker(this, environment), this)
+        prober.start()
         environment.start()
+        environmentProber = prober
         environmentReporter = environment
 
         // /watchdog admin commands (e.g. `dump` the tracked ledger from central).
@@ -93,6 +102,7 @@ class Watchdog : JavaPlugin(), Listener {
         // Flush any queued transfers + transitions before the HTTP client closes.
         inventoryReporter?.stop()
         environmentReporter?.stop()
+        environmentProber?.stop()
         http.close()
     }
 }

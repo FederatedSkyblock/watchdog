@@ -41,7 +41,7 @@ class Rollback(private val plugin: Watchdog) {
             if (rejection.amount <= 0) continue
             destroy(transfer, rejection.amount)
             transfer.actorId?.let {
-                perPlayer.getOrPut(it) { mutableListOf() }.add(RolledBack(transfer.label, rejection.amount))
+                perPlayer.getOrPut(it) { mutableListOf() }.add(RolledBack(transfer.label, rejection.amount, rejection.reason))
             }
         }
         for ((playerId, items) in perPlayer) {
@@ -127,18 +127,23 @@ class Rollback(private val plugin: Watchdog) {
 
     private fun notify(player: Player, items: List<RolledBack>) {
         var message: Component = Component.text("⚠ ", NamedTextColor.RED)
-            .append(Component.text("${items.size} item transfer(s) were rolled back ", NamedTextColor.RED))
-            .append(Component.text("(untracked items destroyed):", NamedTextColor.GRAY))
+            .append(Component.text("${items.size} item movement(s) were rolled back:", NamedTextColor.RED))
         for (item in items) {
             message = message.append(Component.newline())
                 .append(Component.text("  • ${item.amount}× ${item.label}", NamedTextColor.GRAY))
+            if (item.reason.isNotEmpty()) {
+                message = message
+                    .append(Component.text(" — ", NamedTextColor.DARK_GRAY))
+                    .append(Component.text(item.reason, NamedTextColor.DARK_GRAY))
+            }
         }
         player.sendMessage(message)
     }
 
     /** An item amount destroyed for one player, for the summary message. */
-    private data class RolledBack(val label: String, val amount: Int)
+    private data class RolledBack(val label: String, val amount: Int, val reason: String)
 }
 
-/** Central's verdict on one transfer: destroy [amount] of the item at index [index] in the sent batch. */
-data class Rejection(val index: Int, val amount: Int)
+/** Central's verdict on one transfer: destroy [amount] of the item at index [index] in the sent batch,
+ *  with a human-readable [reason] to surface to the player. */
+data class Rejection(val index: Int, val amount: Int, val reason: String = "")

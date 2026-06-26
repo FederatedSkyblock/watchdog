@@ -71,7 +71,7 @@ class PlaceTracker(
                     is Outcome.Err ->
                         plugin.logger.warning("[place] central unreachable; not verified, block kept (${outcome.message})")
                     is Outcome.Ok ->
-                        if (!outcome.value.accepted) rollback(player, block, item, label)
+                        if (!outcome.value.accepted) rollback(player, block, item, label, outcome.value.reason)
                 }
             })
         })
@@ -82,14 +82,15 @@ class PlaceTracker(
      * the placed block from the player's inventory — purging the untracked item from the game, the same
      * "rollback = destroy" rule as a rejected transfer.
      */
-    private fun rollback(player: Player, block: Block, item: ItemStack, label: String) {
+    private fun rollback(player: Player, block: Block, item: ItemStack, label: String, reason: String?) {
         if (!block.type.isAir) block.type = Material.AIR
         val one = item.clone().also { it.amount = 1 }
         player.inventory.removeItem(one)
-        if (logEvents) plugin.logger.info("[place] rolled back ${label} for ${player.name} (block not owned)")
+        val why = reason ?: "this block isn't in your tracked inventory"
+        if (logEvents) plugin.logger.info("[place] rolled back $label for ${player.name}: $why")
         player.sendMessage(
-            Component.text("⚠ ", NamedTextColor.RED)
-                .append(Component.text("That block wasn't in your tracked inventory — it was removed.", NamedTextColor.GRAY)),
+            Component.text("⚠ Placement rolled back — ", NamedTextColor.RED)
+                .append(Component.text(why, NamedTextColor.GRAY)),
         )
     }
 }

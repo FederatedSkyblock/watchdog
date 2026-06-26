@@ -208,6 +208,7 @@ data class MineResponse(
     val drops: List<MineDrop> = emptyList(),
     @SerializedName("container_drops") val containerDrops: List<ContainerDrop> = emptyList(),
     @SerializedName("restore_block") val restoreBlock: Boolean = false,
+    val reason: String? = null,
 )
 
 data class MineDrop(val id: String = "", val count: Int = 0)
@@ -234,7 +235,7 @@ data class PlaceRequest(
     @SerializedName("block_data") val blockData: String,
 )
 
-data class PlaceResponse(val accepted: Boolean = true)
+data class PlaceResponse(val accepted: Boolean = true, val reason: String? = null)
 
 data class PlayerInventoryResponse(val items: List<PlayerItem> = emptyList())
 

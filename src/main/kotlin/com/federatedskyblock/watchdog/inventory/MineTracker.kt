@@ -105,13 +105,12 @@ class MineTracker(
             is Outcome.Ok -> {
                 if (outcome.value.restoreBlock) {
                     block.blockData = savedData
+                    val reason = outcome.value.reason ?: "your tool isn't in your tracked inventory"
                     player.sendMessage(
-                        net.kyori.adventure.text.Component.text(
-                            "⚠ You can't mine with a tool that isn't in your tracked inventory.",
-                            net.kyori.adventure.text.format.NamedTextColor.RED,
-                        ),
+                        net.kyori.adventure.text.Component.text("⚠ Mine rolled back — ", net.kyori.adventure.text.format.NamedTextColor.RED)
+                            .append(net.kyori.adventure.text.Component.text(reason, net.kyori.adventure.text.format.NamedTextColor.GRAY)),
                     )
-                    if (logEvents) plugin.logger.info("[mine] restored ${block.type.key} (tool not tracked) for ${player.name}")
+                    if (logEvents) plugin.logger.info("[mine] restored ${block.type.key} for ${player.name}: $reason")
                     return
                 }
                 for (drop in outcome.value.drops) {

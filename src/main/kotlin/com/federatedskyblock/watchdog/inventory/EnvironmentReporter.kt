@@ -30,7 +30,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
  * Best-effort: if central is unreachable the batch is dropped and **no** callback runs (the world is
  * left exactly as the event left it — vanilla's outcome). Reporting failures never stall the server.
  */
-class EnvironmentReporter(private val plugin: Watchdog) {
+class EnvironmentReporter(private val plugin: Watchdog, private val prober: EnvironmentProber) {
 
     private val queue = ConcurrentLinkedQueue<PendingTransition>()
     private val gson = Gson()
@@ -74,8 +74,17 @@ class EnvironmentReporter(private val plugin: Watchdog) {
             return
         }
 
+        // The probe token anchors elapsed-time calculations in central; without it the batch is
+        // rejected 401. If the prober hasn't landed its first fetch yet (brief window at startup),
+        // drop the batch rather than sending an invalid request.
+        val probeToken = prober.token
+        if (probeToken == null) {
+            plugin.logger.warning("[env] dropping ${pending.size} transition(s): no probe token yet (still warming up)")
+            return
+        }
+
         val url = "$baseUrl/block/environment"
-        val body = gson.toJson(EnvironmentRequest(pending.map { it.toWire() }))
+        val body = gson.toJson(EnvironmentRequest(probeToken, pending.map { it.toWire() }))
         if (logEvents) {
             plugin.logger.info("[env] POST ${pending.size} transition(s) -> $url")
             pending.forEach { plugin.logger.info("[env]   ${it.render()}") }
@@ -90,10 +99,14 @@ class EnvironmentReporter(private val plugin: Watchdog) {
                 }
                 response.status.value to response.bodyAsText()
             }
-            if (status in 200..299) {
-                applyOutcomes(pending, parseOutcomes(responseBody))
-            } else {
-                plugin.logger.warning("[env] central rejected the batch (HTTP $status); leaving the world as-is")
+            when {
+                status in 200..299 -> applyOutcomes(pending, parseOutcomes(responseBody))
+                status == 401 -> plugin.logger.warning(
+                    "[env] central rejected batch 401 (probe token expired or invalid); dropping ${pending.size} transition(s)",
+                )
+                else -> plugin.logger.warning(
+                    "[env] central rejected the batch (HTTP $status); leaving the world as-is",
+                )
             }
         } catch (e: Exception) {
             plugin.logger.warning("[env] failed to send ${pending.size} transition(s) (${e.message}); dropping batch")
@@ -109,7 +122,10 @@ class EnvironmentReporter(private val plugin: Watchdog) {
                 if (outcome.accepted) {
                     transition.onAccept(outcome.drops)
                 } else {
-                    if (logEvents) plugin.logger.info("[env] reverting rejected ${transition.cause} at ${transition.x},${transition.y},${transition.z}")
+                    if (logEvents) {
+                        val why = outcome.reason?.let { " ($it)" } ?: ""
+                        plugin.logger.info("[env] reverting rejected ${transition.cause} at ${transition.x},${transition.y},${transition.z}$why")
+                    }
                     transition.onReject()
                 }
             }
@@ -129,7 +145,10 @@ class EnvironmentReporter(private val plugin: Watchdog) {
 
     // --- wire shapes (mirror central's JSON) ---------------------------------
 
-    private data class EnvironmentRequest(val transitions: List<TransitionWire>)
+    private data class EnvironmentRequest(
+        @SerializedName("probe_token") val probeToken: String,
+        val transitions: List<TransitionWire>,
+    )
 
     data class TransitionWire(
         val cause: String,
@@ -154,6 +173,7 @@ class EnvironmentReporter(private val plugin: Watchdog) {
     data class Outcome(
         val accepted: Boolean = false,
         val drops: List<Drop> = emptyList(),
+        val reason: String? = null,
     )
 
     data class Drop(val id: String = "", val count: Int = 0)
